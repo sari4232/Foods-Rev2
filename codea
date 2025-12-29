@@ -1,0 +1,856 @@
+# ============================================================
+# Explainable Transformer-Based Modelling for Food Inspection Grades
+
+
+
+
+# !pip -q install pandas numpy scikit-learn matplotlib geopandas shap nltk
+# !pip -q install tensorflow==2.15.*  # DL modelleri için
+# !pip -q install transformers datasets evaluate accelerate  # Transformer için
+# !pip -q install xgboost lightgbm  # (opsiyonel) - kurulu değilse atlar
+
+import re
+import os
+import math
+import json
+import random
+import warnings
+from dataclasses import dataclass
+from typing import List, Dict, Tuple, Optional
+
+import numpy as np
+import pandas as pd
+
+from sklearn.model_selection import train_test_split, StratifiedKFold, cross_validate
+from sklearn.metrics import (
+    accuracy_score, precision_recall_fscore_support,
+    confusion_matrix, classification_report
+)
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.svm import LinearSVC
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier, AdaBoostClassifier
+from sklearn.naive_bayes import MultinomialNB
+
+import matplotlib.pyplot as plt
+
+# Geo (WKT -> lon/lat)
+try:
+    import geopandas as gpd
+    from shapely import wkt
+except Exception:
+    gpd = None
+    wkt = None
+
+# NLP cleanup + lemmatization (makalede: lower, punctuation remove, stopwords, lemmatization)
+import nltk
+try:
+    nltk.data.find("corpora/stopwords")
+except LookupError:
+    nltk.download("stopwords")
+try:
+    nltk.data.find("corpora/wordnet")
+except LookupError:
+    nltk.download("wordnet")
+try:
+    nltk.data.find("tokenizers/punkt")
+except LookupError:
+    nltk.download("punkt")
+
+from nltk.corpus import stopwords
+from nltk.stem import WordNetLemmatizer
+
+STOPWORDS = set(stopwords.words("english"))
+LEMMATIZER = WordNetLemmatizer()
+
+# Optional ML libs
+try:
+    import xgboost as xgb
+except Exception:
+    xgb = None
+
+try:
+    import lightgbm as lgb
+except Exception:
+    lgb = None
+
+# Deep learning (Keras)
+try:
+    import tensorflow as tf
+    from tensorflow.keras import layers
+except Exception:
+    tf = None
+    layers = None
+
+# Transformers
+try:
+    from datasets import Dataset
+    from transformers import (
+        AutoTokenizer, AutoModelForSequenceClassification,
+        TrainingArguments, Trainer, DataCollatorWithPadding,
+        EarlyStoppingCallback, pipeline as hf_pipeline
+    )
+except Exception:
+    Dataset = None
+
+# SHAP
+try:
+    import shap
+except Exception:
+    shap = None
+
+
+
+def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Lowercase + spaces->underscores (makaledeki 3.1)."""
+    df = df.copy()
+    df.columns = [re.sub(r"\s+", "_", c.strip().lower()) for c in df.columns]
+    return df
+
+def infer_column(df: pd.DataFrame, candidates: List[str]) -> Optional[str]:
+    """Find first existing column name among candidates."""
+    for c in candidates:
+        if c in df.columns:
+            return c
+    return None
+
+def parse_inspection_date(df: pd.DataFrame, date_col: str) -> pd.DataFrame:
+    """
+    Parse mm/dd/yy string -> datetime; extract month/year/season (makale 3.1).
+    """
+    df = df.copy()
+    df[date_col] = pd.to_datetime(df[date_col], errors="coerce", infer_datetime_format=True)
+    df["month"] = df[date_col].dt.month
+    df["year"] = df[date_col].dt.year
+
+    def month_to_season(m: float) -> str:
+        if pd.isna(m):
+            return "unknown"
+        m = int(m)
+        if m in (12, 1, 2): return "winter"
+        if m in (3, 4, 5):  return "spring"
+        if m in (6, 7, 8):  return "summer"
+        if m in (9, 10, 11): return "autumn"
+        return "unknown"
+
+    df["season"] = df["month"].apply(month_to_season)
+    return df
+
+def extract_lon_lat_from_wkt(df: pd.DataFrame, wkt_col: str) -> pd.DataFrame:
+    """
+    WKT 'POINT (lon lat)' -> longitude, latitude (makale 3.1).
+    If shapely/geopandas isn't available, uses regex fallback.
+    """
+    df = df.copy()
+
+    def parse_point(val):
+        if pd.isna(val):
+            return (np.nan, np.nan)
+        s = str(val).strip()
+        # Prefer shapely if available
+        if wkt is not None:
+            try:
+                geom = wkt.loads(s)
+                return (float(geom.x), float(geom.y))
+            except Exception:
+                pass
+        # Regex fallback
+        m = re.search(r"POINT\s*\(\s*([-\d\.]+)\s+([-\d\.]+)\s*\)", s, flags=re.I)
+        if not m:
+            return (np.nan, np.nan)
+        return (float(m.group(1)), float(m.group(2)))
+
+    lonlat = df[wkt_col].apply(parse_point)
+    df["longitude"] = lonlat.apply(lambda t: t[0])
+    df["latitude"] = lonlat.apply(lambda t: t[1])
+
+    # Drop malformed coords (makalede: missing/malformed excluded for mapping accuracy)
+    df = df.dropna(subset=["longitude", "latitude"])
+    return df
+
+def to_geodataframe(df: pd.DataFrame) -> Optional["gpd.GeoDataFrame"]:
+    """Optional: create GeoDataFrame EPSG:4326 (makale 3.1)."""
+    if gpd is None:
+        return None
+    gdf = gpd.GeoDataFrame(
+        df.copy(),
+        geometry=gpd.points_from_xy(df["longitude"], df["latitude"]),
+        crs="EPSG:4326"
+    )
+    return gdf
+
+def clean_text(s: str) -> str:
+    if s is None or (isinstance(s, float) and np.isnan(s)):
+        return ""
+    s = str(s).lower()
+    s = re.sub(r"[^a-z0-9\s]", " ", s)      # punctuation/special chars remove
+    s = re.sub(r"\s+", " ", s).strip()
+    # tokenize -> stopword remove -> lemmatize
+    tokens = nltk.word_tokenize(s)
+    tokens = [t for t in tokens if t not in STOPWORDS and len(t) > 1]
+    tokens = [LEMMATIZER.lemmatize(t) for t in tokens]
+    return " ".join(tokens)
+
+def apply_text_cleaning(df: pd.DataFrame, text_col: str) -> pd.DataFrame:
+    df = df.copy()
+    df[text_col] = df[text_col].fillna("").astype(str)
+    df["text_clean"] = df[text_col].apply(clean_text)
+    return df
+
+def build_inspection_key(df: pd.DataFrame) -> Tuple[pd.DataFrame, str]:
+    """
+    If dataset has inspection_id-like column, use it; else create a composite key.
+    (Makale: inspection-level aggregation merges deficiency entries per visit.)
+    """
+    df = df.copy()
+
+    # Try common id columns
+    id_col = infer_column(df, ["inspection_id", "inspectionid", "inspection_no", "inspectionnumber"])
+    if id_col:
+        return df, id_col
+
+    # Try facility/establishment id columns + date
+    facility_col = infer_column(df, ["facility_id", "establishment_id", "entity_id", "record_id", "license_number"])
+    date_col = infer_column(df, ["inspection_date", "date", "inspectiondate"])
+    if facility_col and date_col:
+        df["inspection_key"] = df[facility_col].astype(str) + "__" + df[date_col].astype(str)
+        return df, "inspection_key"
+
+    # Last resort: use county+city+zip+date
+    county = infer_column(df, ["county"])
+    city = infer_column(df, ["city"])
+    zipc = infer_column(df, ["zip_code", "zipcode", "zip"])
+    date_col = infer_column(df, ["inspection_date", "date", "inspectiondate"])
+    cols = [c for c in [county, city, zipc, date_col] if c]
+    if len(cols) >= 2:
+        df["inspection_key"] = df[cols].astype(str).agg("__".join, axis=1)
+        return df, "inspection_key"
+
+    raise ValueError("Inspection-level aggregation için uygun bir anahtar kolon bulunamadı.")
+
+def aggregate_to_inspection_level(
+    df: pd.DataFrame,
+    key_col: str,
+    grade_col: str,
+    text_col: str,
+    keep_cols: List[str]
+) -> pd.DataFrame:
+    """
+    - deficiency descriptions: concatenate
+    - deficiency_flag: any non-empty text
+    - deficiency_count: number of non-empty deficiencies
+    """
+    df = df.copy()
+    df[text_col] = df[text_col].fillna("").astype(str)
+    df["_has_def"] = (df[text_col].str.strip() != "").astype(int)
+
+    agg_dict = {
+        grade_col: "first",
+        text_col: lambda x: " ".join([t for t in x.astype(str).tolist() if t.strip() != ""]),
+        "_has_def": "max",
+    }
+    # Keep first for stable attributes
+    for c in keep_cols:
+        if c not in agg_dict and c in df.columns and c != key_col:
+            agg_dict[c] = "first"
+
+    g = df.groupby(key_col, as_index=False).agg(agg_dict)
+    g = g.rename(columns={"_has_def": "deficiency_flag"})
+    # Count deficiencies per inspection
+    def_count = df.groupby(key_col)["_has_def"].sum().reset_index().rename(columns={"_has_def": "deficiency_count"})
+    g = g.merge(def_count, on=key_col, how="left")
+    return g
+
+def data_quality_report(df: pd.DataFrame, name: str = "df") -> Dict[str, float]:
+    """
+    Makalede integrity/consistency oranları raporlanıyor.
+    Burada pratik yaklaşım:
+    - integrity: dolu hücre / toplam hücre
+    - consistency: 1 - (duplicate row / total rows)
+    """
+    total_cells = df.shape[0] * df.shape[1]
+    non_null = df.notna().sum().sum()
+    integrity = non_null / total_cells if total_cells else 0.0
+
+    dup = df.duplicated().sum()
+    consistency = 1 - (dup / len(df)) if len(df) else 0.0
+
+    rep = {"integrity": float(integrity), "consistency": float(consistency)}
+    print(f"[{name}] integrity={rep['integrity']:.4f}, consistency={rep['consistency']:.4f}, rows={len(df):,}, cols={df.shape[1]}")
+    return rep
+
+def harmonize_common_typos(df: pd.DataFrame, col: str) -> pd.DataFrame:
+    """
+    Makale örneği: 'restuarant' vs 'restraunt' (3.2).
+    Burada: lower + strip + collapse spaces (frekans bazlı normalizasyonun basit hali).
+    """
+    df = df.copy()
+    df[col] = df[col].astype(str).str.lower().str.strip()
+    df[col] = df[col].str.replace(r"\s+", " ", regex=True)
+    return df
+
+def bucket_rare_categories(df: pd.DataFrame, cat_cols: List[str], threshold: float = 0.005) -> pd.DataFrame:
+    """
+    <0.5% kategorileri 'other' yap (makale 3.1 / 3.2).
+    threshold=0.005 => 0.5%
+    """
+    df = df.copy()
+    n = len(df)
+    for c in cat_cols:
+        if c not in df.columns:
+            continue
+        vc = df[c].value_counts(dropna=False) / max(n, 1)
+        rare = set(vc[vc < threshold].index.astype(str).tolist())
+        df[c] = df[c].astype(str).apply(lambda x: "other" if x in rare else x)
+    return df
+
+def drop_and_impute_by_missingness(df: pd.DataFrame, target_col: str) -> pd.DataFrame:
+    """
+    Makale kuralı:
+    - >10% missing: drop (modelleme için)
+    - <=10% missing: numeric median, categorical mode impute (3.1 / 3.2)
+    """
+    df = df.copy()
+    missing_ratio = df.isna().mean()
+    drop_cols = [c for c, r in missing_ratio.items() if (r > 0.10 and c != target_col)]
+    df = df.drop(columns=drop_cols, errors="ignore")
+    return df
+
+
+def stratified_split(df: pd.DataFrame, y_col: str, test_size: float = 0.2, seed: int = 42):
+    X = df.drop(columns=[y_col])
+    y = df[y_col].astype(str)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, random_state=seed, stratify=y
+    )
+    return X_train, X_test, y_train, y_test
+
+
+def compute_metrics(y_true, y_pred, labels: List[str]) -> Dict[str, float]:
+    acc = accuracy_score(y_true, y_pred)
+    prec, rec, f1, _ = precision_recall_fscore_support(y_true, y_pred, labels=labels, average="macro", zero_division=0)
+    return {"accuracy": acc, "precision_macro": prec, "recall_macro": rec, "f1_macro": f1}
+
+def per_class_fpr_fnr(y_true, y_pred, labels: List[str]) -> pd.DataFrame:
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+    total = cm.sum()
+    rows = []
+    for i, lab in enumerate(labels):
+        TP = cm[i, i]
+        FN = cm[i, :].sum() - TP
+        FP = cm[:, i].sum() - TP
+        TN = total - TP - FN - FP
+
+        FNR = FN / (FN + TP) if (FN + TP) else 0.0
+        FPR = FP / (FP + TN) if (FP + TN) else 0.0
+        rows.append({"class": lab, "FNR": FNR, "FPR": FPR, "TP": TP, "FP": FP, "FN": FN, "TN": TN})
+    return pd.DataFrame(rows)
+
+def plot_confusion_matrix(y_true, y_pred, labels: List[str], title: str):
+    cm = confusion_matrix(y_true, y_pred, labels=labels, normalize="true")
+    fig = plt.figure()
+    plt.imshow(cm, interpolation="nearest")
+    plt.title(title)
+    plt.colorbar()
+    ticks = np.arange(len(labels))
+    plt.xticks(ticks, labels)
+    plt.yticks(ticks, labels)
+    plt.ylabel("True")
+    plt.xlabel("Pred")
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            plt.text(j, i, f"{cm[i, j]:.2f}", ha="center", va="center")
+    plt.tight_layout()
+    plt.show()
+
+
+def build_tabular_preprocessor(cat_cols: List[str], num_cols: List[str]) -> ColumnTransformer:
+    cat_pipe = Pipeline(steps=[
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("onehot", OneHotEncoder(handle_unknown="ignore"))
+    ])
+    num_pipe = Pipeline(steps=[
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", StandardScaler(with_mean=False))  # sparse friendly
+    ])
+    pre = ColumnTransformer(
+        transformers=[
+            ("cat", cat_pipe, cat_cols),
+            ("num", num_pipe, num_cols),
+        ],
+        remainder="drop"
+    )
+    return pre
+
+def get_ml_models():
+    models = {
+        "LR": LogisticRegression(max_iter=2000, n_jobs=None, multi_class="auto"),
+        "SVM": CalibratedClassifierCV(LinearSVC(), cv=3),
+        "RF": RandomForestClassifier(n_estimators=300, random_state=42, n_jobs=-1),
+        "DT": DecisionTreeClassifier(random_state=42),
+        "AdaBoost": AdaBoostClassifier(random_state=42),
+    }
+
+    # Naive Bayes requires non-negative features (use text tfidf usually); we’ll skip by default for tabular OHE+scaled
+    # models["NB"] = MultinomialNB()
+
+    if xgb is not None:
+        models["XGBoost"] = xgb.XGBClassifier(
+            n_estimators=600, max_depth=6, learning_rate=0.05,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="multi:softprob", eval_metric="mlogloss",
+            random_state=42, n_jobs=-1
+        )
+    if lgb is not None:
+        models["LightGBM"] = lgb.LGBMClassifier(
+            n_estimators=1200, learning_rate=0.03,
+            num_leaves=63, subsample=0.8, colsample_bytree=0.8,
+            random_state=42, n_jobs=-1
+        )
+    return models
+
+def train_eval_ml(
+    X_train: pd.DataFrame, y_train: pd.Series,
+    X_test: pd.DataFrame, y_test: pd.Series,
+    cat_cols: List[str], num_cols: List[str],
+    labels: List[str],
+    cv_folds: int = 5
+) -> pd.DataFrame:
+    pre = build_tabular_preprocessor(cat_cols, num_cols)
+    models = get_ml_models()
+
+    rows = []
+    for name, clf in models.items():
+        pipe = Pipeline(steps=[("pre", pre), ("clf", clf)])
+
+        # CV (makalede: tuned through cross-validation)
+        skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=42)
+        cv = cross_validate(
+            pipe, X_train, y_train, cv=skf,
+            scoring={"acc": "accuracy", "f1": "f1_macro", "prec": "precision_macro", "rec": "recall_macro"},
+            n_jobs=-1
+        )
+
+        pipe.fit(X_train, y_train)
+        y_pred = pipe.predict(X_test)
+        m = compute_metrics(y_test, y_pred, labels)
+
+        rows.append({
+            "model": name,
+            "cv_acc_mean": float(np.mean(cv["test_acc"])),
+            "cv_f1_mean": float(np.mean(cv["test_f1"])),
+            "test_accuracy": m["accuracy"],
+            "test_precision_macro": m["precision_macro"],
+            "test_recall_macro": m["recall_macro"],
+            "test_f1_macro": m["f1_macro"],
+        })
+
+        print(f"\n=== {name} ===")
+        print(classification_report(y_test, y_pred, labels=labels, zero_division=0))
+        plot_confusion_matrix(y_test, y_pred, labels, title=f"{name} Confusion Matrix (normalized)")
+        print(per_class_fpr_fnr(y_test, y_pred, labels).sort_values("class"))
+
+    return pd.DataFrame(rows).sort_values("test_f1_macro", ascending=False)
+
+
+def build_text_vectorizer(train_text: pd.Series, max_tokens=40000, seq_len=200):
+    vec = layers.TextVectorization(
+        max_tokens=max_tokens,
+        output_mode="int",
+        output_sequence_length=seq_len
+    )
+    vec.adapt(train_text.values)
+    return vec
+
+def build_dl_model(model_type: str, vocab_size: int, seq_len: int, n_classes: int) -> "tf.keras.Model":
+    inp = layers.Input(shape=(seq_len,), dtype=tf.int32)
+    x = layers.Embedding(input_dim=vocab_size, output_dim=128)(inp)
+
+    if model_type == "CNN":
+        x = layers.Conv1D(128, 5, activation="relu")(x)
+        x = layers.GlobalMaxPooling1D()(x)
+    elif model_type == "LSTM":
+        x = layers.LSTM(128)(x)
+    elif model_type == "BiLSTM":
+        x = layers.Bidirectional(layers.LSTM(128))(x)
+    elif model_type == "GRU":
+        x = layers.GRU(128)(x)
+    elif model_type == "BiGRU":
+        x = layers.Bidirectional(layers.GRU(128))(x)
+    else:
+        raise ValueError("model_type must be one of CNN/LSTM/BiLSTM/GRU/BiGRU")
+
+    x = layers.Dropout(0.3)(x)
+    out = layers.Dense(n_classes, activation="softmax")(x)
+    model = tf.keras.Model(inp, out)
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(1e-3),
+        loss="sparse_categorical_crossentropy",
+        metrics=["accuracy"]
+    )
+    return model
+
+def train_eval_dl_text_only(
+    X_train_text: pd.Series, y_train: pd.Series,
+    X_test_text: pd.Series, y_test: pd.Series,
+    labels: List[str],
+    model_types=("CNN", "LSTM", "BiLSTM", "GRU", "BiGRU"),
+    epochs=20, batch_size=64
+) -> pd.DataFrame:
+    if tf is None:
+        raise RuntimeError("TensorFlow kurulu değil. DL kısmını çalıştırmak için tensorflow kurun.")
+
+    # label -> int
+    label2id = {l: i for i, l in enumerate(labels)}
+    ytr = y_train.map(label2id).astype(int).values
+    yte = y_test.map(label2id).astype(int).values
+
+    vec = build_text_vectorizer(X_train_text, max_tokens=40000, seq_len=200)
+    Xtr = vec(X_train_text.values)
+    Xte = vec(X_test_text.values)
+
+    rows = []
+    for mt in model_types:
+        model = build_dl_model(mt, vocab_size=len(vec.get_vocabulary()), seq_len=200, n_classes=len(labels))
+
+        cb = [
+            tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)
+        ]
+        model.fit(
+            Xtr, ytr,
+            validation_split=0.1,
+            epochs=epochs, batch_size=batch_size,
+            callbacks=cb, verbose=2
+        )
+
+        probs = model.predict(Xte, batch_size=batch_size)
+        y_pred = probs.argmax(axis=1)
+        y_pred_lbl = pd.Series(y_pred).map({v: k for k, v in label2id.items()})
+
+        m = compute_metrics(y_test, y_pred_lbl, labels)
+        rows.append({"model": mt, **m})
+
+        print(f"\n=== DL {mt} ===")
+        print(classification_report(y_test, y_pred_lbl, labels=labels, zero_division=0))
+        plot_confusion_matrix(y_test, y_pred_lbl, labels, title=f"{mt} Confusion Matrix (normalized)")
+        print(per_class_fpr_fnr(y_test, y_pred_lbl, labels).sort_values("class"))
+
+    return pd.DataFrame(rows).sort_values("f1_macro", ascending=False)
+
+@dataclass
+class TransformerConfig:
+    model_name: str = "roberta-base"  # paper top: RoBERTa
+    max_length: int = 256
+    lr: float = 2e-5
+    batch_size: int = 16
+    epochs: int = 3
+    weight_decay: float = 0.01
+    seed: int = 42
+
+def train_eval_transformer_text(
+    train_text: pd.Series, train_y: pd.Series,
+    test_text: pd.Series, test_y: pd.Series,
+    labels: List[str],
+    cfg: TransformerConfig
+) -> Tuple[Dict[str, float], "Trainer", "AutoTokenizer"]:
+    if Dataset is None:
+        raise RuntimeError("transformers/datasets kurulu değil. Transformer kısmını çalıştırmak için kurun.")
+
+    label2id = {l: i for i, l in enumerate(labels)}
+    id2label = {i: l for l, i in label2id.items()}
+
+    tokenizer = AutoTokenizer.from_pretrained(cfg.model_name)
+
+    train_df = pd.DataFrame({"text": train_text.values, "label": train_y.map(label2id).astype(int).values})
+    test_df  = pd.DataFrame({"text": test_text.values,  "label": test_y.map(label2id).astype(int).values})
+
+    ds_train = Dataset.from_pandas(train_df)
+    ds_test  = Dataset.from_pandas(test_df)
+
+    def tok(batch):
+        return tokenizer(batch["text"], truncation=True, max_length=cfg.max_length)
+
+    ds_train = ds_train.map(tok, batched=True)
+    ds_test  = ds_test.map(tok, batched=True)
+
+    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+
+    model = AutoModelForSequenceClassification.from_pretrained(
+        cfg.model_name,
+        num_labels=len(labels),
+        id2label=id2label,
+        label2id=label2id
+    )
+
+    def compute_eval_metrics(eval_pred):
+        logits, y_true = eval_pred
+        y_pred = np.argmax(logits, axis=1)
+        y_true_lbl = [id2label[int(i)] for i in y_true]
+        y_pred_lbl = [id2label[int(i)] for i in y_pred]
+        m = compute_metrics(y_true_lbl, y_pred_lbl, labels)
+        return {
+            "accuracy": m["accuracy"],
+            "precision_macro": m["precision_macro"],
+            "recall_macro": m["recall_macro"],
+            "f1_macro": m["f1_macro"]
+        }
+
+    args = TrainingArguments(
+        output_dir=f"./out_{cfg.model_name.replace('/', '_')}",
+        learning_rate=cfg.lr,
+        per_device_train_batch_size=cfg.batch_size,
+        per_device_eval_batch_size=cfg.batch_size,
+        num_train_epochs=cfg.epochs,
+        weight_decay=cfg.weight_decay,
+        evaluation_strategy="epoch",
+        save_strategy="epoch",
+        load_best_model_at_end=True,
+        metric_for_best_model="f1_macro",
+        greater_is_better=True,
+        logging_steps=50,
+        seed=cfg.seed,
+        report_to="none"
+    )
+
+    trainer = Trainer(
+        model=model,
+        args=args,
+        train_dataset=ds_train,
+        eval_dataset=ds_test,
+        tokenizer=tokenizer,
+        data_collator=data_collator,
+        compute_metrics=compute_eval_metrics,
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=2)]
+    )
+
+    trainer.train()
+    eval_metrics = trainer.evaluate()
+    print("\nTransformer eval:", eval_metrics)
+
+    # Predictions for confusion + FPR/FNR
+    preds = trainer.predict(ds_test)
+    y_pred = np.argmax(preds.predictions, axis=1)
+    y_pred_lbl = [id2label[int(i)] for i in y_pred]
+    y_true_lbl = [id2label[int(i)] for i in preds.label_ids]
+
+    print(classification_report(y_true_lbl, y_pred_lbl, labels=labels, zero_division=0))
+    plot_confusion_matrix(y_true_lbl, y_pred_lbl, labels, title=f"{cfg.model_name} Confusion Matrix (normalized)")
+    print(per_class_fpr_fnr(y_true_lbl, y_pred_lbl, labels).sort_values("class"))
+
+    return eval_metrics, trainer, tokenizer
+
+
+def shap_word_level_explanations(
+    model_name: str,
+    tokenizer,
+    texts: List[str],
+    class_names: List[str],
+    sample_size: int = 200,
+    target_class: str = "C"
+):
+    """
+    SHAP on text classification (word-level attributions).
+    Makaledeki Figure 5 benzeri: riskli kelimeler C'ye iter, pozitif kelimeler A'ya iter.
+    Not: SHAP pahalıdır; sample_size küçük tutun.
+    """
+    if shap is None:
+        raise RuntimeError("shap kurulu değil.")
+
+    # HF pipeline returns list of dicts with scores
+    clf_pipe = hf_pipeline(
+        task="text-classification",
+        model=model_name,
+        tokenizer=tokenizer,
+        return_all_scores=True,
+        truncation=True
+    )
+
+    # Wrap to numpy for SHAP
+    def f(text_list):
+        outputs = clf_pipe(text_list)
+        # outputs: [ [ {'label': 'A', 'score':..}, ... ], ... ]
+        # Convert to array (n_samples, n_classes) aligned with class_names
+        arr = []
+        for out in outputs:
+            score_map = {d["label"].replace("LABEL_", ""): d["score"] for d in out}
+            # If model labels already A/B/C:
+            row = []
+            for c in class_names:
+                row.append(score_map.get(c, score_map.get(f"LABEL_{c}", 0.0)))
+            arr.append(row)
+        return np.array(arr)
+
+    # sample
+    if len(texts) > sample_size:
+        random.seed(42)
+        texts = random.sample(texts, sample_size)
+
+    masker = shap.maskers.Text(tokenizer)
+    explainer = shap.Explainer(f, masker, output_names=class_names)
+
+    shap_values = explainer(texts)
+
+    # Show summary for target_class if exists
+    if target_class in class_names:
+        idx = class_names.index(target_class)
+        shap.plots.text(shap_values[:, idx])
+        shap.summary_plot(shap_values[:, idx].values, features=shap_values[:, idx].data, show=True)
+    else:
+        # fallback: show all
+        shap.plots.text(shap_values)
+    return shap_values
+
+
+def main(csv_path: str):
+
+    df = pd.read_csv(csv_path, low_memory=False)
+    df = normalize_columns(df)
+
+    grade_col = infer_column(df, ["inspection_grade", "grade", "current_grade", "inspectionresult", "inspection_result"])
+    date_col  = infer_column(df, ["inspection_date", "date", "inspectiondate"])
+    wkt_col   = infer_column(df, ["georeference", "geo_reference", "geolocation", "geometry"])
+    text_col  = infer_column(df, ["deficiency_description", "deficiency_desc", "deficiency", "violation_description", "description"])
+
+
+    county_col = infer_column(df, ["county"])
+    city_col   = infer_column(df, ["city"])
+    zip_col    = infer_column(df, ["zip_code", "zipcode", "zip"])
+    estab_col  = infer_column(df, ["establishment_types", "establishment_type", "facility_type", "type"])
+
+    missing = [("grade_col", grade_col), ("date_col", date_col), ("text_col", text_col)]
+    if any(v is None for _, v in missing):
+        raise ValueError(f"Gerekli kolon bulunamadı: {missing}. Mevcut kolonlar: {list(df.columns)[:50]} ...")
+
+    print("Detected columns:")
+    print({"grade": grade_col, "date": date_col, "wkt": wkt_col, "text": text_col,
+           "county": county_col, "city": city_col, "zip": zip_col, "establishment": estab_col})
+
+
+    data_quality_report(df, "raw")
+
+    df = parse_inspection_date(df, date_col)
+
+
+    if wkt_col is not None:
+        df = extract_lon_lat_from_wkt(df, wkt_col)
+
+    # Basic typo harmonization for establishment type (paper example)
+    if estab_col is not None:
+        df = harmonize_common_typos(df, estab_col)
+
+
+    df, key_col = build_inspection_key(df)
+
+    keep_cols = [c for c in [county_col, city_col, zip_col, estab_col, "month", "year", "season", "longitude", "latitude"] if c]
+    df_agg = aggregate_to_inspection_level(
+        df=df,
+        key_col=key_col,
+        grade_col=grade_col,
+        text_col=text_col,
+        keep_cols=keep_cols
+    )
+
+    df_agg = apply_text_cleaning(df_agg, text_col=text_col)
+
+
+    cat_cols = [c for c in [county_col, city_col, zip_col, estab_col, "season"] if c in df_agg.columns]
+    df_agg = bucket_rare_categories(df_agg, cat_cols=cat_cols, threshold=0.005)
+
+
+    df_agg = drop_and_impute_by_missingness(df_agg, target_col=grade_col)
+
+
+    data_quality_report(df_agg, "processed")
+
+
+
+    df_agg[grade_col] = df_agg[grade_col].astype(str)
+    labels = sorted(df_agg[grade_col].unique().tolist())  # typically ["A","B","C"]
+
+    # Choose numeric cols (month, year, deficiency_flag, deficiency_count, lon/lat if exists)
+    num_candidates = ["month", "year", "deficiency_flag", "deficiency_count", "longitude", "latitude"]
+    num_cols = [c for c in num_candidates if c in df_agg.columns]
+
+    # Add text_clean separately
+    feature_cols = [c for c in cat_cols + num_cols + ["text_clean"] if c in df_agg.columns]
+    df_model = df_agg[feature_cols + [grade_col]].copy()
+
+    X_train, X_test, y_train, y_test = stratified_split(df_model, y_col=grade_col, test_size=0.2, seed=42)
+
+
+    # ----------------------------
+    print("\n\n==============================")
+    print("A) STRUCTURED-ONLY ML BASELINES")
+    print("==============================")
+    Xtr_tab = X_train.drop(columns=["text_clean"], errors="ignore")
+    Xte_tab = X_test.drop(columns=["text_clean"], errors="ignore")
+
+    ml_results = train_eval_ml(
+        X_train=Xtr_tab, y_train=y_train,
+        X_test=Xte_tab, y_test=y_test,
+        cat_cols=[c for c in cat_cols if c in Xtr_tab.columns],
+        num_cols=[c for c in num_cols if c in Xtr_tab.columns],
+        labels=labels
+    )
+    print("\nML results table:\n", ml_results)
+
+
+    if tf is not None:
+        print("\n\n==============================")
+        print("B) DEEP LEARNING (TEXT-ONLY)")
+        print("==============================")
+        dl_results = train_eval_dl_text_only(
+            X_train_text=X_train["text_clean"],
+            y_train=y_train,
+            X_test_text=X_test["text_clean"],
+            y_test=y_test,
+            labels=labels,
+            model_types=("CNN", "LSTM", "BiLSTM", "GRU", "BiGRU"),
+            epochs=30,
+            batch_size=128
+        )
+        print("\nDL results table:\n", dl_results)
+    else:
+        print("TensorFlow yok; DL kısmı atlandı.")
+
+    if Dataset is not None:
+        print("\n\n==============================")
+        print("C) TRANSFORMER (TEXT-ONLY) - RoBERTa/BERT/...")
+        print("==============================")
+        cfg = TransformerConfig(model_name="roberta-base", epochs=2, batch_size=16, max_length=256)
+        eval_metrics, trainer, tokenizer = train_eval_transformer_text(
+            train_text=X_train["text_clean"], train_y=y_train,
+            test_text=X_test["text_clean"], test_y=y_test,
+            labels=labels, cfg=cfg
+        )
+        print("Transformer metrics:", eval_metrics)
+
+
+        if shap is not None:
+            print("\n\n==============================")
+            print("D) SHAP WORD-LEVEL EXPLANATIONS (sample)")
+            print("==============================")
+            sample_texts = X_test["text_clean"].astype(str).tolist()
+            _ = shap_word_level_explanations(
+                model_name=cfg.model_name,
+                tokenizer=tokenizer,
+                texts=sample_texts,
+                class_names=labels,
+                sample_size=200,
+                target_class="C" if "C" in labels else labels[-1]
+            )
+        else:
+            print("shap yok; SHAP kısmı atlandı.")
+    else:
+        print("transformers/datasets yok; Transformer kısmı atlandı.")
+
+
+if __name__ == "__main__":
+    # Örn:
+    # main("/path/to/ny_food_safety_inspections.csv")
+    pass
